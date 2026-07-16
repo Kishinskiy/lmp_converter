@@ -6,9 +6,7 @@ from PIL import Image
 
 
 def load_local_palette():
-    """
-    Загружает оригинальную локальную палитру palette.lmp из папки со скриптом.
-    """
+    """ Загружает оригинальную локальную палитру palette.lmp из папки со скриптом. """
     pal_name = "palette.lmp"
     if not os.path.exists(pal_name):
         print(f"--> ОШИБКА: Файл '{pal_name}' не найден в папке со скриптом!")
@@ -22,8 +20,7 @@ def load_local_palette():
                 print(f"--> ОШИБКА: Файл '{pal_name}' поврежден или его размер не равен 768 байт.")
                 return None
 
-            # Если палитра из игры 6-битная (VGA стандарт, макс значения <= 63),
-            # масштабируем её до современных 8-бит (0-255)
+            # Масштабируем 6-битную палитру VGA до 8-бит
             if max(raw_data) <= 63:
                 scaled = bytearray()
                 for b in raw_data:
@@ -40,7 +37,6 @@ def load_local_palette():
 
 def get_target_directory():
     if len(sys.argv) > 1:
-        # sys.argv[1] — это гарантированная строка с путем, переданная из терминала
         return os.path.abspath(sys.argv[1])
 
     print("Укажите путь к папке с файлами текстур:")
@@ -49,77 +45,70 @@ def get_target_directory():
 
 
 def convert_quake_textures():
-    # Загружаем палитру в первую очередь
+    # 1. Загружаем палитру
     active_palette = load_local_palette()
     if not active_palette:
         return
 
+    # 2. Получаем рабочую директорию
     target_dir = get_target_directory()
     if not os.path.exists(target_dir):
-        print(f"Ошибка: Путь не существует: {target_dir}")
+        print(f"--> ОШИБКА: Указанная папка не существует: {target_dir}")
         return
 
-    search_path = os.path.join(target_dir, "*.lmp")
-    files = glob.glob(search_path)
+    # 3. Ищем .lmp файлы (без учета регистра)
+    search_pattern = os.path.join(target_dir, "*.[lL][mM][pP]")
+    lmp_files = [f for f in glob.glob(search_pattern) if os.path.basename(f).lower() != "palette.lmp"]
 
-    if not files:
-        print(f"Файлы .lmp не найдены в директории: {target_dir}")
+    total_files = len(lmp_files)
+    print(f"Найдено файлов для обработки: {total_files}")
+    if total_files == 0:
         return
 
+    # 4. Создаем папку для сохранения результатов
     output_dir = os.path.join(target_dir, "output_png")
     os.makedirs(output_dir, exist_ok=True)
+    print(f"Результаты сохраняются в: {output_dir}")
 
-    print(f"Найдено файлов для обработки: {len(files)}")
-    print(f"Результаты сохраняются в: {output_dir}\n")
     success_count = 0
 
-    for lmp_path in files:
-        filename = os.path.basename(lmp_path).lower()
-
-        # Пропускаем сам файл палитры, если он лежит в исходниках
-        if filename in ["palette.lmp", "colormap.lmp"]:
-            continue
-
+    # 5. Цикл обработки файлов
+    for file_path in lmp_files:
+        filename = os.path.basename(file_path)
         try:
-            with open(lmp_path, "rb") as f:
-                file_data = f.read()
+            with open(file_path, "rb") as f:
+                # Особая обработка для шрифта консоли, у которого нет заголовка размера
+                if filename.upper() == "CONCHARS.LMP":
+                    width, height = 128, 128
+                    pixel_data = f.read(width * height)
+                else:
+                    # Первые 4 байта — ширина (uint32), следующие 4 байта — высота (uint32)
+                    header = f.read(8)
+                    if len(header) < 8:
+                        continue
 
-            if len(file_data) < 40:
-                continue
+                    width, height = struct.unpack("<II", header)
+                    expected_pixels = width * height
+                    pixel_data = f.read(expected_pixels)
 
-            # Чтение 40-байтного заголовка Miptex
-            width, height = struct.unpack("<II", file_data[16:24])
-            mip_offsets = struct.unpack("<IIII", file_data[24:40])
+                if len(pixel_data) != width * height or width == 0 or height == 0:
+                    continue
 
-            if width == 0 or height == 0 or width > 2048 or height > 2048:
-                continue
+                # Создаем индексированное изображение в Pillow (режим 'P')
+                img = Image.frombytes("P", (width, height), pixel_data)
 
-            mip0_size = width * height
-            first_mip_offset = mip_offsets[0]  # Берем строго первый индекс смещения текстуры
+                # Применяем загруженную палитру Quake
+                img.putpalette(active_palette)
 
-            # Извлекаем пиксели
-            pixel_data = file_data[first_mip_offset:first_mip_offset + mip0_size]
-            if len(pixel_data) < mip0_size:
-                continue
-
-            # Собираем изображение и накладываем вашу палитру
-            img = Image.frombytes("P", (width, height), pixel_data)
-            img.putpalette(active_palette)
-
-            # Конвертируем в RGB, фиксируя оригинальные цвета
-            rgb_img = img.convert("RGB")
-
-            base_name = os.path.splitext(filename)[0]
-            png_path = os.path.join(output_dir, f"{base_name}.png")
-            rgb_img.save(png_path, "PNG")
-
-            print(f"Сконвертировано: {filename} -> {width}x{height}")
-            success_count += 1
+                # Сохраняем в PNG
+                output_name = os.path.splitext(filename)[0] + ".png"
+                img.save(os.path.join(output_dir, output_name))
+                success_count += 1
 
         except Exception as e:
-            print(f"Ошибка при обработке {filename}: {e}")
+            print(f"Ошибка при обработке файла {filename}: {e}")
 
-    print(f"\nГотово! Успешно переведено в PNG: {success_count} из {len(files)}")
+    print(f"\nГотово! Успешно переведено в PNG: {success_count} из {total_files}")
 
 
 if __name__ == "__main__":
